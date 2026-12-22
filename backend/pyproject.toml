@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trustgraph-backend"
+version = "0.4.0"
+description = "Self-reflective multi-agent verification engine with hybrid RAG, Responsible AI LLM judges, and telemetry."
+readme = "../README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "pydantic>=2.7.0",
+]
