@@ -1,20 +1,26 @@
 from __future__ import annotations
 
-import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from app.agents.critique import SelfReflectionCritiqueAgent
+from app.agents.decomposer import ClaimDecomposerAgent
 from app.agents.judge import ResponsibleAIJudge
 from app.agents.state import VerificationState
+from app.agents.verifier import ClaimVerifierAgent
 from app.config import Settings, settings
+from app.graph.knowledge_graph import TrustKnowledgeGraph
+from app.llm.provider import estimate_cost_usd
 from app.models.schemas import (
     AgentTraceStep,
     AtomicClaimResult,
+    ClaimDecomposition,
     EvidenceChunk,
     VerdictLabel,
 )
-from app.rag.vector_store import HybridRAGStore, tokenize
+from app.rag.vector_store import HybridRAGStore
 
 try:
     from langgraph.graph import END, StateGraph  # type: ignore
@@ -23,33 +29,66 @@ try:
 except Exception:
     HAS_LANGGRAPH = False
 
-SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|;\s+")
-NEGATION_MARKERS = frozenset({"not", "never", "no", "cannot", "false", "fails", "without"})
-
 
 class TrustGraphPipeline:
     """
-    Self-reflective multi-agent verification state graph.
-
-    Nodes:
-      1. decomposer       -> Splits input text into concise atomic claims.
-      2. retriever        -> Runs hybrid BM25 + Dense RRF search (parallel in treatment).
-      3. verifier         -> Computes evidence entailment and confidence per claim.
-      4. self_reflection  -> Critiques low-confidence claims and crafts refined queries.
-      5. llm_judge        -> Applies Responsible AI rubrics and hallucination gates.
-      6. synthesizer      -> Aggregates final verdict and calibrated confidence.
+    Stateful LangGraph multi-agent verification pipeline orchestrating seven stages:
+    decomposer -> retriever -> verifier -> self_reflection (bounded loop)
+               -> graph_builder -> llm_judge -> synthesizer.
     """
 
     def __init__(
         self,
         store: HybridRAGStore,
-        judge: ResponsibleAIJudge | None = None,
+        knowledge_graph: Optional[TrustKnowledgeGraph] = None,
+        judge: Optional[ResponsibleAIJudge] = None,
         cfg: Settings = settings,
     ) -> None:
         self.store = store
-        self.judge = judge or ResponsibleAIJudge()
+        self.knowledge_graph = knowledge_graph or TrustKnowledgeGraph()
+        self.knowledge_graph.sync_from_store(self.store)
+
         self.cfg = cfg
+        self.decomposer = ClaimDecomposerAgent()
+        self.verifier = ClaimVerifierAgent()
+        self.critique = SelfReflectionCritiqueAgent(
+            max_rounds=cfg.max_reflection_rounds,
+            min_confidence=cfg.min_confidence_to_exit,
+            early_exit_confidence=cfg.early_exit_confidence,
+        )
+        self.judge = judge or ResponsibleAIJudge()
         self._compiled_graph = self._build_langgraph() if HAS_LANGGRAPH else None
+
+    def sync_graph(self) -> None:
+        self.knowledge_graph.sync_from_store(self.store)
+
+    def _emit(self, state: VerificationState, event: Dict[str, Any]) -> None:
+        cb: Optional[Callable[[Dict[str, Any]], None]] = state.get("event_callback")
+        if cb is not None:
+            cb(event)
+
+    def _make_span(
+        self,
+        node_name: str,
+        status: str,
+        t0: float,
+        tokens_in: int,
+        tokens_out: int,
+        model: str,
+        details: Dict[str, Any],
+        parent_span_id: Optional[str] = None,
+    ) -> AgentTraceStep:
+        return AgentTraceStep(
+            span_id=uuid.uuid4().hex[:12],
+            parent_span_id=parent_span_id,
+            node_name=node_name,
+            status=status,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            estimated_cost_usd=estimate_cost_usd(model, tokens_in, tokens_out),
+            details=details,
+        )
 
     def _build_langgraph(self):
         graph = StateGraph(VerificationState)
@@ -57,6 +96,7 @@ class TrustGraphPipeline:
         graph.add_node("retriever", self._node_retrieve)
         graph.add_node("verifier", self._node_verify)
         graph.add_node("self_reflection", self._node_reflect)
+        graph.add_node("graph_builder", self._node_build_graph)
         graph.add_node("llm_judge", self._node_judge)
         graph.add_node("synthesizer", self._node_synthesize)
 
@@ -66,173 +106,145 @@ class TrustGraphPipeline:
         graph.add_edge("verifier", "self_reflection")
         graph.add_conditional_edges(
             "self_reflection",
-            self._route_after_reflection,
-            {"retrieve": "retriever", "judge": "llm_judge"},
+            lambda st: "retrieve" if st.get("needs_reflection", False) else "graph",
+            {"retrieve": "retriever", "graph": "graph_builder"},
         )
+        graph.add_edge("graph_builder", "llm_judge")
         graph.add_edge("llm_judge", "synthesizer")
         graph.add_edge("synthesizer", END)
         return graph.compile()
 
-    def _route_after_reflection(self, state: VerificationState) -> str:
-        if state.get("needs_reflection", False):
-            return "retrieve"
-        return "judge"
-
     def _node_decompose(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
-        raw = state["raw_text"].strip()
-        parts = [p.strip() for p in SENTENCE_SPLIT.split(raw) if len(p.strip()) >= 8]
-        claims = parts[:8] if parts else [raw]
+        raw = state["raw_text"]
+        decomposed = self.decomposer.decompose(raw)
+        tok_in = max(16, int(len(raw.split()) * 1.3))
+        tok_out = max(12, len(decomposed) * 18)
 
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="decomposer",
-                status="completed",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=max(12, len(raw.split()) * 2),
-                details={"claim_count": len(claims)},
-            )
+        span = self._make_span(
+            node_name="decomposer",
+            status="completed",
+            t0=t0,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            model=self.cfg.generator_model,
+            details={
+                "claim_count": len(decomposed),
+                "multi_hop_claims": sum(1 for c in decomposed if c.is_compound_hop),
+            },
         )
+        self._emit(state, {"event": "node_complete", "node": "decomposer", "claims": len(decomposed)})
         return {
             **state,
-            "atomic_claims": claims,
+            "decomposed_claims": decomposed,
             "reflection_round": 0,
             "refinement_queries": {},
-            "trace": trace,
+            "reflections": [],
+            "trace": [*state.get("trace", []), span],
         }
 
     def _node_retrieve(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
-        claims = state["atomic_claims"]
+        claims: List[ClaimDecomposition] = state["decomposed_claims"]
         top_k = state.get("top_k", self.cfg.top_k_evidence)
+        domain = state.get("domain_filter")
         refinements = state.get("refinement_queries", {})
         variant = state.get("experiment_variant", "treatment")
+        r_round = state.get("reflection_round", 0)
 
-        def fetch_one(idx_claim: Tuple[int, str]) -> Tuple[str, List[EvidenceChunk]]:
-            idx, claim_text = idx_claim
-            cid = f"claim-{idx + 1}"
-            query = refinements.get(cid, claim_text)
-            return cid, self.store.search(query, top_k=top_k)
+        target_claims = (
+            [c for c in claims if c.claim_id in refinements]
+            if r_round > 0 and refinements
+            else claims
+        )
+
+        def fetch_one(claim: ClaimDecomposition) -> Tuple[str, List[EvidenceChunk]]:
+            query = refinements.get(claim.claim_id, claim.normalized_text)
+            boosts = self.knowledge_graph.compute_multihop_boosts(query, hops=2)
+            chunks = self.store.search(
+                query,
+                top_k=top_k,
+                domain_filter=domain,
+                graph_boosts=boosts,
+                use_mmr=True,
+            )
+            return claim.claim_id, chunks
 
         evidence_map: Dict[str, List[EvidenceChunk]] = dict(state.get("evidence_by_claim", {}))
-        items = list(enumerate(claims))
-        if variant == "treatment" and len(items) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
-                for cid, chunks in pool.map(fetch_one, items):
+        if variant == "treatment" and len(target_claims) > 1:
+            workers = min(self.cfg.max_parallel_workers, len(target_claims))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for cid, chunks in pool.map(fetch_one, target_claims):
                     evidence_map[cid] = chunks
         else:
-            for pair in items:
-                cid, chunks = fetch_one(pair)
+            for claim in target_claims:
+                cid, chunks = fetch_one(claim)
                 evidence_map[cid] = chunks
 
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="retriever",
-                status="completed",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=sum(len(c.split()) for c in claims),
-                details={
-                    "mode": "parallel_rrf" if variant == "treatment" else "sequential_rrf",
-                    "round": state.get("reflection_round", 0),
-                    "total_chunks": sum(len(v) for v in evidence_map.values()),
-                },
-            )
+        tok_in = sum(len(c.claim_text.split()) for c in target_claims)
+        span = self._make_span(
+            node_name="retriever",
+            status="completed",
+            t0=t0,
+            tokens_in=tok_in,
+            tokens_out=0,
+            model=self.cfg.generator_model,
+            details={
+                "mode": "parallel_hybrid_graph" if variant == "treatment" else "sequential_hybrid_graph",
+                "round": r_round,
+                "queried_claims": len(target_claims),
+                "total_chunks": sum(len(v) for v in evidence_map.values()),
+            },
         )
-        return {**state, "evidence_by_claim": evidence_map, "trace": trace}
-
-    def _score_claim_entailment(
-        self, claim_text: str, evidence: List[EvidenceChunk]
-    ) -> Tuple[VerdictLabel, float, str]:
-        if not evidence:
-            return VerdictLabel.INSUFFICIENT_EVIDENCE, 0.25, "No relevant evidence indexed."
-
-        claim_tokens = set(tokenize(claim_text))
-        claim_neg = bool(set(claim_text.lower().split()) & NEGATION_MARKERS)
-
-        best_overlap = 0.0
-        best_chunk = evidence[0]
-        contradiction_detected = False
-
-        for chunk in evidence:
-            ev_tokens = set(tokenize(chunk.text))
-            overlap = len(claim_tokens & ev_tokens) / max(1, len(claim_tokens))
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best_chunk = chunk
-            ev_neg = bool(set(chunk.text.lower().split()) & NEGATION_MARKERS)
-            if overlap >= 0.45 and claim_neg != ev_neg:
-                contradiction_detected = True
-
-        dense_signal = max(0.0, best_chunk.dense_score)
-        confidence = min(0.98, round(0.65 * best_overlap + 0.35 * dense_signal, 4))
-
-        if contradiction_detected:
-            return (
-                VerdictLabel.REFUTED,
-                max(0.65, confidence),
-                f"Negation conflict detected against source '{best_chunk.title}'.",
-            )
-        if best_overlap >= 0.50:
-            return (
-                VerdictLabel.SUPPORTED,
-                max(0.75, confidence),
-                f"Corroborated by '{best_chunk.title}' (lexical overlap={best_overlap:.2f}).",
-            )
-        if best_overlap >= 0.25:
-            return (
-                VerdictLabel.PARTIALLY_SUPPORTED,
-                max(0.50, confidence),
-                f"Partial overlap with '{best_chunk.title}'; requires additional corroboration.",
-            )
-        return (
-            VerdictLabel.INSUFFICIENT_EVIDENCE,
-            min(0.45, confidence),
-            "Retrieved passages did not cover key entities in this claim.",
-        )
+        self._emit(state, {"event": "node_complete", "node": "retriever", "round": r_round})
+        return {**state, "evidence_by_claim": evidence_map, "trace": [*state.get("trace", []), span]}
 
     def _node_verify(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
-        claims = state["atomic_claims"]
-        evidence_map = state["evidence_by_claim"]
+        claims: List[ClaimDecomposition] = state["decomposed_claims"]
+        ev_map = state["evidence_by_claim"]
         r_round = state.get("reflection_round", 0)
+        prev_results = {r.claim_id: r for r in state.get("claim_results", [])}
 
         results: List[AtomicClaimResult] = []
-        for idx, claim_text in enumerate(claims):
-            cid = f"claim-{idx + 1}"
-            ev = evidence_map.get(cid, [])
-            verdict, conf, rationale = self._score_claim_entailment(claim_text, ev)
-            results.append(
-                AtomicClaimResult(
-                    claim_id=cid,
-                    claim_text=claim_text,
-                    verdict=verdict,
-                    confidence=conf,
-                    supporting_evidence=ev,
-                    rationale=rationale,
-                    reflection_rounds=r_round,
-                )
-            )
+        for claim in claims:
+            chunks = ev_map.get(claim.claim_id, [])
+            res = self.verifier.verify_claim(claim, chunks, reflection_round=r_round)
+            results.append(res)
 
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="verifier",
-                status="completed",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=len(results) * 48,
-                details={
-                    "avg_confidence": round(
-                        sum(r.confidence for r in results) / max(1, len(results)), 4
-                    )
-                },
-            )
+        reflections = list(state.get("reflections", []))
+        res_by_id = {r.claim_id: r for r in results}
+        for ev in reflections:
+            if ev.confidence_after is None and ev.claim_id in res_by_id:
+                ev.confidence_after = res_by_id[ev.claim_id].confidence
+
+        if prev_results and r_round > 0:
+            merged: List[AtomicClaimResult] = []
+            for r in results:
+                prev = prev_results.get(r.claim_id)
+                if prev and prev.confidence > r.confidence and r.verdict != VerdictLabel.REFUTED:
+                    merged.append(prev)
+                else:
+                    merged.append(r)
+            results = merged
+
+        avg_conf = round(sum(r.confidence for r in results) / max(1, len(results)), 4)
+        span = self._make_span(
+            node_name="verifier",
+            status="completed",
+            t0=t0,
+            tokens_in=len(results) * 64,
+            tokens_out=len(results) * 28,
+            model=self.cfg.generator_model,
+            details={"avg_confidence": avg_conf, "round": r_round},
         )
-        return {**state, "claim_results": results, "trace": trace}
+        self._emit(state, {"event": "node_complete", "node": "verifier", "avg_confidence": avg_conf})
+        return {
+            **state,
+            "claim_results": results,
+            "reflections": reflections,
+            "trace": [*state.get("trace", []), span],
+        }
 
     def _node_reflect(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
@@ -240,70 +252,115 @@ class TrustGraphPipeline:
         r_round = state.get("reflection_round", 0)
         variant = state.get("experiment_variant", "treatment")
 
-        avg_conf = sum(r.confidence for r in results) / max(1, len(results))
-        refinements: Dict[str, str] = {}
+        needs_ref, refinements, new_events, early_exit = self.critique.critique(
+            results=results, current_round=r_round, experiment_variant=variant
+        )
 
-        # Treatment variant short-circuits early when confidence already clears threshold
-        if variant == "treatment" and avg_conf >= self.cfg.early_exit_confidence:
-            needs_reflection = False
-        elif r_round < self.cfg.max_reflection_rounds:
-            for r in results:
-                if r.confidence < self.cfg.min_confidence_to_exit:
-                    key_terms = " ".join(tokenize(r.claim_text)[:6])
-                    refinements[r.claim_id] = f"{key_terms} verification evidence policy benchmark"
-            needs_reflection = bool(refinements)
-        else:
-            needs_reflection = False
-
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="self_reflection",
-                status="retrying" if needs_reflection else "accepted",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=32 if needs_reflection else 12,
-                details={
-                    "round": r_round,
-                    "refined_claims": list(refinements.keys()),
-                    "early_exit": variant == "treatment" and avg_conf >= self.cfg.early_exit_confidence,
-                },
-            )
+        span = self._make_span(
+            node_name="self_reflection",
+            status="retrying" if needs_ref else ("early_exit" if early_exit else "accepted"),
+            t0=t0,
+            tokens_in=36 if needs_ref else 14,
+            tokens_out=24 if needs_ref else 8,
+            model=self.cfg.generator_model,
+            details={
+                "round": r_round,
+                "early_exit": early_exit,
+                "refined_claims": list(refinements.keys()),
+            },
+        )
+        self._emit(
+            state,
+            {
+                "event": "node_complete",
+                "node": "self_reflection",
+                "retrying": needs_ref,
+                "early_exit": early_exit,
+            },
         )
         return {
             **state,
-            "needs_reflection": needs_reflection,
-            "reflection_round": r_round + (1 if needs_reflection else 0),
+            "needs_reflection": needs_ref,
+            "reflection_round": r_round + (1 if needs_ref else 0),
             "refinement_queries": refinements,
-            "trace": trace,
+            "reflections": [*state.get("reflections", []), *new_events],
+            "trace": [*state.get("trace", []), span],
+        }
+
+    def _node_build_graph(self, state: VerificationState) -> VerificationState:
+        t0 = time.perf_counter()
+        results = list(state["claim_results"])
+        graph_payload, trust_map = self.knowledge_graph.build_verification_graph(results)
+
+        updated_results: List[AtomicClaimResult] = [
+            r.model_copy(update={"graph_trust_score": trust_map.get(r.claim_id, r.confidence)})
+            for r in results
+        ]
+
+        span = self._make_span(
+            node_name="graph_builder",
+            status="completed",
+            t0=t0,
+            tokens_in=0,
+            tokens_out=0,
+            model="local-analytical",
+            details={
+                "nodes": len(graph_payload.nodes),
+                "edges": len(graph_payload.edges),
+                "contradiction_pairs": len(graph_payload.contradiction_pairs),
+                "avg_claim_trust": graph_payload.avg_claim_trust,
+            },
+        )
+        self._emit(
+            state, {"event": "node_complete", "node": "graph_builder", "nodes": len(graph_payload.nodes)}
+        )
+        return {
+            **state,
+            "claim_results": updated_results,
+            "trust_graph": graph_payload,
+            "trace": [*state.get("trace", []), span],
         }
 
     def _node_judge(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
-        scorecard = self.judge.evaluate(state["raw_text"], state["claim_results"])
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="llm_judge",
-                status="passed" if scorecard.passed_policy_gate else "flagged",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=96,
-                details={
-                    "overall_score": scorecard.overall_score,
-                    "flag_count": len(scorecard.hallucination_flags),
-                },
-            )
+        scorecard = self.judge.evaluate(
+            raw_text=state["raw_text"],
+            claims=state["claim_results"],
+            graph=state.get("trust_graph"),
         )
-        return {**state, "judge_scorecard": scorecard, "trace": trace}
+        span = self._make_span(
+            node_name="llm_judge",
+            status="passed" if scorecard.passed_policy_gate else "flagged",
+            t0=t0,
+            tokens_in=max(80, len(state["claim_results"]) * 72),
+            tokens_out=64,
+            model=self.cfg.judge_model,
+            details={
+                "overall_score": scorecard.overall_score,
+                "agreement": scorecard.inter_judge_agreement,
+                "hallucination_flags": len(scorecard.hallucination_flags),
+                "policy_violations": len(scorecard.policy_violations),
+            },
+        )
+        self._emit(
+            state,
+            {
+                "event": "node_complete",
+                "node": "llm_judge",
+                "passed": scorecard.passed_policy_gate,
+                "score": scorecard.overall_score,
+            },
+        )
+        return {**state, "judge_scorecard": scorecard, "trace": [*state.get("trace", []), span]}
 
     def _node_synthesize(self, state: VerificationState) -> VerificationState:
         t0 = time.perf_counter()
         results = state["claim_results"]
         scorecard = state["judge_scorecard"]
+        graph = state.get("trust_graph")
 
         verdicts = [r.verdict for r in results]
-        if VerdictLabel.REFUTED in verdicts:
+        if VerdictLabel.REFUTED in verdicts or scorecard.policy_violations:
             overall = VerdictLabel.REFUTED
         elif all(v == VerdictLabel.SUPPORTED for v in verdicts) and scorecard.passed_policy_gate:
             overall = VerdictLabel.SUPPORTED
@@ -313,31 +370,32 @@ class TrustGraphPipeline:
             overall = VerdictLabel.INSUFFICIENT_EVIDENCE
 
         mean_claim_conf = sum(r.confidence for r in results) / max(1, len(results))
-        calibrated_conf = round(0.6 * mean_claim_conf + 0.4 * scorecard.overall_score, 4)
-
-        duration_ms = (time.perf_counter() - t0) * 1000.0
-        trace = list(state.get("trace", []))
-        trace.append(
-            AgentTraceStep(
-                node_name="synthesizer",
-                status="completed",
-                duration_ms=round(duration_ms, 3),
-                tokens_used=24,
-                details={"verdict": overall.value},
-            )
+        graph_trust = graph.avg_claim_trust if graph else mean_claim_conf
+        calibrated_conf = round(
+            0.50 * mean_claim_conf + 0.30 * scorecard.overall_score + 0.20 * graph_trust, 4
         )
+
+        span = self._make_span(
+            node_name="synthesizer",
+            status="completed",
+            t0=t0,
+            tokens_in=24,
+            tokens_out=20,
+            model=self.cfg.generator_model,
+            details={"verdict": overall.value, "calibrated_confidence": calibrated_conf},
+        )
+        self._emit(state, {"event": "node_complete", "node": "synthesizer", "verdict": overall.value})
         return {
             **state,
             "overall_verdict": overall,
             "overall_confidence": calibrated_conf,
-            "trace": trace,
+            "trace": [*state.get("trace", []), span],
         }
 
     def run(self, initial_state: VerificationState) -> VerificationState:
         if self._compiled_graph is not None:
             return self._compiled_graph.invoke(initial_state)
 
-        # Deterministic local fallback execution matching the exact LangGraph topology
         state = self._node_decompose(initial_state)
         while True:
             state = self._node_retrieve(state)
@@ -345,6 +403,7 @@ class TrustGraphPipeline:
             state = self._node_reflect(state)
             if not state.get("needs_reflection", False):
                 break
+        state = self._node_build_graph(state)
         state = self._node_judge(state)
         state = self._node_synthesize(state)
         return state

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trustgraph-backend"
-version = "0.4.0"
-description = "Self-reflective multi-agent verification engine with hybrid RAG, Responsible AI LLM judges, and telemetry."
+version = "2.0.0"
+description = "Self-reflective multi-agent verification engine with Knowledge Graph trust propagation, hybrid RAG, Responsible AI LLM judges, and statistical A/B experimentation."
 readme = "../README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -8,6 +8,7 @@ services:
       - TRUSTGRAPH_ENV=production
       - TRUSTGRAPH_LOG_LEVEL=INFO
       - TRUSTGRAPH_MAX_REFLECTIONS=2
+      - TRUSTGRAPH_DB_PATH=/tmp/trustgraph_audit.db
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
       interval: 15s

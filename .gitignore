@@ -7,5 +7,7 @@ dist/
 build/
 node_modules/
 .env
+*.db
+*.sqlite
 *.log
 .DS_Store

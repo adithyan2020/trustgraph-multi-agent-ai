@@ -1,94 +1,102 @@
 import unittest
 
-from app.agents.graph import TrustGraphPipeline
-from app.agents.judge import ResponsibleAIJudge
-from app.experiments.ab_testing import ABTestingEngine
-from app.models.schemas import VerdictLabel
-from app.rag.vector_store import HybridRAGStore
-from app.telemetry.observer import TelemetryCollector
+from app.agents.decomposer import ClaimDecomposerAgent
+from app.models.schemas import VerdictLabel, VerifyClaimRequest
+from app.service import TrustGraphService
 
 
-class TestTrustGraphPipeline(unittest.TestCase):
+class TestVerificationPipeline(unittest.TestCase):
     def setUp(self) -> None:
-        self.store = HybridRAGStore(embedding_dim=128)
-        self.store.seed_default_corpus()
-        self.pipeline = TrustGraphPipeline(store=self.store, judge=ResponsibleAIJudge())
+        self.service = TrustGraphService(seed_corpus=True)
 
-    def test_hybrid_rrf_retrieval_ranks_relevant_document_first(self) -> None:
-        hits = self.store.search("Reciprocal Rank Fusion BM25 dense embeddings", top_k=3)
-        self.assertGreaterEqual(len(hits), 1)
-        self.assertEqual(hits[0].doc_id, "doc-rag-01")
-        self.assertGreater(hits[0].rrf_score, 0.0)
+    def test_decomposer_resolves_pronouns_and_normalizes_numbers(self) -> None:
+        decomposer = ClaimDecomposerAgent()
+        claims = decomposer.decompose(
+            "TrustGraph executes claim retrieval in parallel. It reduced median latency by 40 percent."
+        )
+        self.assertEqual(len(claims), 2)
+        self.assertIn("TrustGraph", claims[1].claim_text)
+        self.assertIn("40%", claims[1].normalized_text)
+        self.assertEqual(claims[1].depends_on, ["claim-1"])
 
-    def test_supported_claim_passes_policy_gate(self) -> None:
-        state = self.pipeline.run(
-            {
-                "request_id": "req-1",
-                "session_id": "sess-alpha",
-                "raw_text": (
-                    "Hybrid retrieval combines sparse BM25 lexical matching with dense semantic "
-                    "vector embeddings using Reciprocal Rank Fusion. Parallel multi-agent "
-                    "verification reduces median latency by 40 percent."
+    def test_supported_multiclaim_verification_and_semantic_cache(self) -> None:
+        text = (
+            "Hybrid retrieval combines sparse Okapi BM25+ lexical matching with dense semantic "
+            "vector embeddings using Reciprocal Rank Fusion. TrustGraph executes atomic claim "
+            "retrieval concurrently and reduced median end-to-end latency by 40 percent."
+        )
+        r1 = self.service.verify(
+            VerifyClaimRequest(session_id="s-1", text=text, force_variant="treatment")
+        )
+        self.assertFalse(r1.cache_hit)
+        self.assertEqual(r1.overall_verdict, VerdictLabel.SUPPORTED)
+        self.assertTrue(r1.judge_scorecard.passed_policy_gate)
+        self.assertGreater(len(r1.trust_graph.nodes), 2)
+
+        r2 = self.service.verify(
+            VerifyClaimRequest(session_id="s-1", text=text, force_variant="treatment")
+        )
+        self.assertTrue(r2.cache_hit)
+        self.assertEqual(r2.overall_verdict, VerdictLabel.SUPPORTED)
+
+    def test_numeric_hallucination_is_caught_and_refuted(self) -> None:
+        resp = self.service.verify(
+            VerifyClaimRequest(
+                session_id="s-num",
+                text=(
+                    "TrustGraph parallel execution reduced median end-to-end latency by 95 percent "
+                    "compared to sequential single-pass verification."
                 ),
-                "experiment_variant": "treatment",
-                "top_k": 3,
-                "trace": [],
-            }
+                use_cache=False,
+                force_variant="control",
+            )
         )
-        self.assertEqual(state["overall_verdict"], VerdictLabel.SUPPORTED)
-        self.assertTrue(state["judge_scorecard"].passed_policy_gate)
-        self.assertGreaterEqual(state["judge_scorecard"].groundedness, 0.6)
-        node_names = [step.node_name for step in state["trace"]]
-        self.assertIn("decomposer", node_names)
-        self.assertIn("llm_judge", node_names)
+        self.assertEqual(resp.overall_verdict, VerdictLabel.REFUTED)
+        self.assertFalse(resp.judge_scorecard.passed_policy_gate)
+        self.assertTrue(
+            any("conflict" in f.lower() for f in resp.judge_scorecard.hallucination_flags)
+        )
 
-    def test_contradictory_claim_triggers_refutation(self) -> None:
-        state = self.pipeline.run(
-            {
-                "request_id": "req-2",
-                "session_id": "sess-beta",
-                "raw_text": (
-                    "Hybrid retrieval never combines sparse BM25 lexical matching with dense "
-                    "semantic vector embeddings using Reciprocal Rank Fusion."
+    def test_negation_flip_triggers_refutation(self) -> None:
+        resp = self.service.verify(
+            VerifyClaimRequest(
+                session_id="s-neg",
+                text=(
+                    "Hybrid retrieval never combines sparse Okapi BM25+ lexical matching with "
+                    "dense semantic vector embeddings using Reciprocal Rank Fusion."
                 ),
-                "experiment_variant": "control",
-                "top_k": 3,
-                "trace": [],
-            }
+                use_cache=False,
+            )
         )
-        self.assertEqual(state["overall_verdict"], VerdictLabel.REFUTED)
-        self.assertFalse(state["judge_scorecard"].passed_policy_gate)
+        self.assertEqual(resp.overall_verdict, VerdictLabel.REFUTED)
+        self.assertFalse(resp.judge_scorecard.passed_policy_gate)
 
-    def test_ab_testing_and_telemetry(self) -> None:
-        ab = ABTestingEngine(treatment_ratio=0.5)
-        v1 = ab.assign_variant("user-42")
-        v2 = ab.assign_variant("user-42")
-        self.assertEqual(v1, v2)
-
-        for ms in [1400.0, 1450.0, 1390.0]:
-            ab.record_outcome("control", ms, 0.84)
-        for ms in [840.0, 860.0, 855.0]:
-            ab.record_outcome("treatment", ms, 0.93)
-
-        summary = ab.summary()
-        self.assertGreater(summary["latency_reduction_pct"], 35.0)
-        self.assertLess(summary["welch_t_p_value"], 0.01)
-
-        tel = TelemetryCollector()
-        state = self.pipeline.run(
-            {
-                "request_id": "req-3",
-                "session_id": "user-42",
-                "raw_text": "Automated LLM judges evaluate groundedness and citation precision.",
-                "experiment_variant": "treatment",
-                "top_k": 2,
-                "trace": [],
-            }
+    def test_batch_verification_and_sse_callbacks(self) -> None:
+        events = []
+        resp = self.service.verify(
+            VerifyClaimRequest(
+                session_id="s-cb",
+                text="Raft guarantees Election Safety and Log Matching across replicated state machines.",
+                use_cache=False,
+            ),
+            event_callback=lambda ev: events.append(ev),
         )
-        tel.record_run(12.4, state["trace"], state["judge_scorecard"].passed_policy_gate)
-        snap = tel.snapshot()
-        self.assertEqual(snap["total_requests"], 1)
-        self.assertIn("retriever", snap["nodes"])
+        self.assertEqual(resp.overall_verdict, VerdictLabel.SUPPORTED)
+        nodes_seen = [e["node"] for e in events]
+        self.assertIn("decomposer", nodes_seen)
+        self.assertIn("graph_builder", nodes_seen)
+        self.assertIn("llm_judge", nodes_seen)
+
+        batch = self.service.verify_batch(
+            items=[
+                "Coordination of Benefits algorithms compare primary and secondary coverage records in SQL Server.",
+                "Quantum orbital propulsion satellites relay telemetry using sapphire antennas.",
+            ],
+            session_id="s-batch",
+        )
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(batch[0].overall_verdict, VerdictLabel.SUPPORTED)
+        self.assertEqual(batch[1].overall_verdict, VerdictLabel.INSUFFICIENT_EVIDENCE)
 
 
 if __name__ == "__main__":

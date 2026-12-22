@@ -1,28 +1,30 @@
 from __future__ import annotations
 
-import time
-import uuid
-from typing import Dict
+import json
+from typing import Dict, Iterator, List
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
-from app.agents.graph import TrustGraphPipeline
-from app.agents.judge import ResponsibleAIJudge
 from app.config import settings
-from app.experiments.ab_testing import ABTestingEngine
 from app.models.schemas import (
+    BatchVerifyRequest,
     DocumentIngestRequest,
+    DocumentSummary,
+    TrustGraphPayload,
     VerificationResponse,
     VerifyClaimRequest,
 )
-from app.rag.vector_store import HybridRAGStore
-from app.telemetry.observer import TelemetryCollector
+from app.service import TrustGraphService
 
 app = FastAPI(
-    title="TrustGraph Multi-Agent Verification API",
-    version="0.4.0",
-    description="Self-reflective LangGraph verification workspace with Responsible AI LLM judges.",
+    title=settings.app_name,
+    version=settings.version,
+    description=(
+        "Self-reflective LangGraph multi-agent verification workspace with hybrid RAG, "
+        "Knowledge Graph trust propagation, Responsible AI LLM judges, and A/B telemetry."
+    ),
 )
 
 app.add_middleware(
@@ -33,80 +35,88 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-rag_store = HybridRAGStore(
-    embedding_dim=settings.embedding_dim,
-    rrf_k=settings.rrf_k,
-    chunk_words=settings.chunk_size_words,
-    overlap_words=settings.chunk_overlap_words,
-)
-rag_store.seed_default_corpus()
-
-pipeline = TrustGraphPipeline(store=rag_store, judge=ResponsibleAIJudge(), cfg=settings)
-ab_engine = ABTestingEngine(treatment_ratio=settings.treatment_rollout_ratio)
-telemetry = TelemetryCollector()
+service = TrustGraphService(cfg=settings, seed_corpus=True)
 
 
 @app.get("/api/v1/health")
 def health() -> Dict[str, object]:
-    return {
-        "status": "ok",
-        "indexed_chunks": len(rag_store.chunks),
-        "environment": settings.environment,
-    }
+    return service.health()
+
+
+@app.get("/api/v1/documents", response_model=List[DocumentSummary])
+def list_documents() -> List[DocumentSummary]:
+    return service.list_documents()
 
 
 @app.post("/api/v1/documents/ingest")
 def ingest_document(payload: DocumentIngestRequest) -> Dict[str, object]:
-    added = rag_store.ingest_document(
-        doc_id=payload.doc_id,
-        title=payload.title,
-        content=payload.content,
-        source_url=payload.source_url,
-        metadata={k: str(v) for k, v in payload.metadata.items()},
-    )
-    return {"doc_id": payload.doc_id, "chunks_indexed": added, "total_chunks": len(rag_store.chunks)}
+    return service.ingest_document(payload)
 
 
 @app.post("/api/v1/verify", response_model=VerificationResponse)
 def verify_claims(payload: VerifyClaimRequest) -> VerificationResponse:
-    req_id = str(uuid.uuid4())
-    variant = ab_engine.assign_variant(payload.session_id, force_variant=payload.force_variant)
+    return service.verify(payload)
 
-    t0 = time.perf_counter()
-    final_state = pipeline.run(
-        {
-            "request_id": req_id,
-            "session_id": payload.session_id,
-            "raw_text": payload.text,
-            "experiment_variant": variant,
-            "top_k": payload.top_k,
-            "trace": [],
-        }
-    )
-    total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
-    scorecard = final_state["judge_scorecard"]
-    ab_engine.record_outcome(variant, total_ms, scorecard.overall_score)
-    telemetry.record_run(total_ms, final_state["trace"], scorecard.passed_policy_gate)
-
-    return VerificationResponse(
-        request_id=req_id,
+@app.post("/api/v1/verify/batch", response_model=List[VerificationResponse])
+def verify_batch(payload: BatchVerifyRequest) -> List[VerificationResponse]:
+    return service.verify_batch(
+        items=payload.items,
         session_id=payload.session_id,
-        experiment_variant=variant,
-        overall_verdict=final_state["overall_verdict"],
-        overall_confidence=final_state["overall_confidence"],
-        claims=final_state["claim_results"],
-        judge_scorecard=scorecard,
-        trace=final_state["trace"],
-        total_latency_ms=total_ms,
+        top_k=payload.top_k,
+        force_variant=payload.force_variant,
     )
+
+
+@app.post("/api/v1/verify/stream")
+def verify_stream(payload: VerifyClaimRequest) -> StreamingResponse:
+    """Stream live multi-agent node transitions and final payload over Server-Sent Events."""
+    events: List[Dict[str, object]] = []
+
+    def on_event(ev: Dict[str, object]) -> None:
+        events.append(ev)
+
+    response = service.verify(payload, event_callback=on_event)
+
+    def sse_generator() -> Iterator[str]:
+        for ev in events:
+            yield f"event: node\ndata: {json.dumps(ev)}\n\n"
+        yield f"event: complete\ndata: {response.model_dump_json()}\n\n"
+
+    return StreamingResponse(sse_generator(), media_type="text/event-stream")
+
+
+@app.get("/api/v1/runs")
+def list_runs(limit: int = 25) -> List[Dict[str, object]]:
+    return service.audit_store.list_runs(limit=limit)
+
+
+@app.get("/api/v1/runs/{request_id}", response_model=VerificationResponse)
+def get_run(request_id: str) -> VerificationResponse:
+    run = service.audit_store.get_run(request_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Verification run not found")
+    return run
+
+
+@app.get("/api/v1/graph/{request_id}", response_model=TrustGraphPayload)
+def get_graph(request_id: str) -> TrustGraphPayload:
+    run = service.audit_store.get_run(request_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="TrustGraph payload not found")
+    return run.trust_graph
 
 
 @app.get("/api/v1/ab-tests/summary")
 def ab_summary() -> Dict[str, object]:
-    return ab_engine.summary()
+    return service.ab_engine.summary()
 
 
 @app.get("/api/v1/telemetry")
 def telemetry_snapshot() -> Dict[str, object]:
-    return telemetry.snapshot()
+    return service.telemetry.snapshot()
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics() -> str:
+    return service.telemetry.prometheus_metrics()
